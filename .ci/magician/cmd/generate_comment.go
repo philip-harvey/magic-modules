@@ -64,6 +64,79 @@ type MissingTestInfo struct {
 	Tests         []string
 }
 
+// ExhaustiveTransitionResult represents coverage for a single SET/MODIFY/UNSET
+// transition returned by `diff-processor detect-missing-tests --exhaustive`.
+type ExhaustiveTransitionResult struct {
+	Status     string `json:"status"`
+	CoveredBy  string `json:"coveredBy,omitempty"`
+	UnsetMode  string `json:"unsetMode,omitempty"`
+	ExemptCode string `json:"exemptCode,omitempty"`
+}
+
+// IsMissing reports whether the transition is neither covered nor exempt.
+func (tr ExhaustiveTransitionResult) IsMissing() bool {
+	return tr.Status != "COVERED" && tr.Status != "EXEMPT"
+}
+
+// FormatCell formats a transition result for a GitHub Markdown table cell,
+// visually distinguishing action needed (MISSING) from covered and exempt.
+func (tr ExhaustiveTransitionResult) FormatCell() string {
+	switch tr.Status {
+	case "COVERED":
+		if tr.CoveredBy != "" {
+			if tr.UnsetMode != "" {
+				return fmt.Sprintf("✅ Covered<br><sub>%s, %s</sub>", tr.CoveredBy, tr.UnsetMode)
+			}
+			return fmt.Sprintf("✅ Covered<br><sub>%s</sub>", tr.CoveredBy)
+		}
+		return "✅ Covered"
+	case "EXEMPT":
+		if tr.ExemptCode != "" {
+			return fmt.Sprintf("➖ *Exempt*<br><sub><code>%s</code></sub>", tr.ExemptCode)
+		}
+		return "➖ *Exempt*"
+	default:
+		return "❌ **MISSING**"
+	}
+}
+
+type ExhaustiveFieldStatus struct {
+	FieldPath     string                     `json:"fieldPath"`
+	IsNestedBlock bool                       `json:"isNestedBlock"`
+	Set           ExhaustiveTransitionResult `json:"set"`
+	Modify        ExhaustiveTransitionResult `json:"modify"`
+	Unset         ExhaustiveTransitionResult `json:"unset"`
+}
+
+// Kind returns "NestedBlock" or "Leaf" for the Markdown table Kind column.
+func (f *ExhaustiveFieldStatus) Kind() string {
+	if f.IsNestedBlock {
+		return "NestedBlock"
+	}
+	return "Leaf"
+}
+
+// HasMissing reports whether any transition on the field requires action.
+func (f *ExhaustiveFieldStatus) HasMissing() bool {
+	return f.Set.IsMissing() || f.Modify.IsMissing() || f.Unset.IsMissing()
+}
+
+// StatusIcon returns ❌ if any transition on the field is missing, or ✅ otherwise.
+func (f *ExhaustiveFieldStatus) StatusIcon() string {
+	if f.HasMissing() {
+		return "❌"
+	}
+	return "✅"
+}
+
+// The output of `diff-processor detect-missing-tests --exhaustive`.
+type ExhaustiveMissingTestInfo struct {
+	Fields             map[string]*ExhaustiveFieldStatus `json:"fields"`
+	IncompleteFields   []string                          `json:"incompleteFields"`
+	SkippedUpdateSteps []string                          `json:"skippedUpdateSteps,omitempty"`
+	SuggestedTestNote  string                            `json:"suggestedTestNote,omitempty"`
+}
+
 // The output of `diff-processor detect-unreadable-tests`.
 type UnreadableTestsReport struct {
 	NewUnreadableTests   map[string]string
@@ -92,16 +165,36 @@ type Errors struct {
 }
 
 type diffCommentData struct {
-	CommitSHA            string
-	Diffs                []Diff
-	BreakingChanges      []BreakingChange
-	MissingServiceLabels []string
-	MissingTests         map[string]*MissingTestInfo
-	UnreadableTests      *UnreadableTestsReport
-	MissingDocs          *MissingDocsSummary
-	MissingIdentity      map[string]*MissingIdentityInfo
-	MultipleResources    []string
-	Errors               []Errors
+	CommitSHA              string
+	Diffs                  []Diff
+	BreakingChanges        []BreakingChange
+	MissingServiceLabels   []string
+	MissingTests           map[string]*MissingTestInfo
+	ExhaustiveMissingTests map[string]*ExhaustiveMissingTestInfo
+	UnreadableTests        *UnreadableTestsReport
+	MissingDocs            *MissingDocsSummary
+	MissingIdentity        map[string]*MissingIdentityInfo
+	MultipleResources      []string
+	Errors                 []Errors
+}
+
+// HasIncompleteExhaustiveTests reports whether any evaluated resource has
+// incomplete exhaustive lifecycle test coverage.
+func (d diffCommentData) HasIncompleteExhaustiveTests() bool {
+	for _, info := range d.ExhaustiveMissingTests {
+		if info == nil {
+			continue
+		}
+		if len(info.IncompleteFields) > 0 {
+			return true
+		}
+		for _, field := range info.Fields {
+			if field != nil && field.HasMissing() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type simpleSchemaDiff struct {
@@ -242,8 +335,36 @@ func execGenerateComment(prNumber int, ghTokenMagicModules, buildId, buildStep, 
 	data := diffCommentData{
 		CommitSHA: commitSha,
 	}
+	var repos []*source.Repo
+	var providerRepos []*source.Repo
+	commitSHAs := map[string]string{}
+	oldCommitSHAs := map[string]string{}
 	for _, repo := range []*source.Repo{&tpgRepo, &tpgbRepo, &tgcRepo, &tfoicsRepo} {
 		errors[repo.Title] = []string{}
+		variablePath := fmt.Sprintf("/workspace/commitSHA_modular-magician_%s.txt", repo.Name)
+		oldVariablePath := fmt.Sprintf("/workspace/commitSHA_modular-magician_%s-old.txt", repo.Name)
+		commitSHA, err := rnr.ReadFile(variablePath)
+		if err != nil {
+			errors[repo.Title] = append(errors[repo.Title], "Failed to read commit sha from file")
+			continue
+		}
+		oldCommitSHA, err := rnr.ReadFile(oldVariablePath)
+		if err != nil {
+			errors[repo.Title] = append(errors[repo.Title], "Failed to read old commit sha from file")
+			continue
+		}
+		if strings.TrimSpace(commitSHA) != "" && strings.TrimSpace(commitSHA) == strings.TrimSpace(oldCommitSHA) {
+			fmt.Printf("Skipping clone of %q; new and old commit SHAs match\n", repo.Name)
+			continue
+		}
+		commitSHAs[repo.Name] = commitSHA
+		oldCommitSHAs[repo.Name] = oldCommitSHA
+		repos = append(repos, repo)
+		if repo == &tpgRepo || repo == &tpgbRepo {
+			providerRepos = append(providerRepos, repo)
+		}
+	}
+	for _, repo := range repos {
 		repo.Branch = newBranch
 		repo.Cloned = true
 		if err := ctlr.Clone(repo); err != nil {
@@ -259,7 +380,7 @@ func execGenerateComment(prNumber int, ghTokenMagicModules, buildId, buildStep, 
 	}
 
 	diffs := []Diff{}
-	for _, repo := range []*source.Repo{&tpgRepo, &tpgbRepo, &tgcRepo, &tfoicsRepo} {
+	for _, repo := range repos {
 		if !repo.Cloned {
 			fmt.Println("Skipping diff; repo failed to clone: ", repo.Name)
 			continue
@@ -270,24 +391,12 @@ func execGenerateComment(prNumber int, ghTokenMagicModules, buildId, buildStep, 
 			errors[repo.Title] = append(errors[repo.Title], "Failed to compute repo diff shortstats")
 		}
 		if shortStat != "" {
-			variablePath := fmt.Sprintf("/workspace/commitSHA_modular-magician_%s.txt", repo.Name)
-			oldVariablePath := fmt.Sprintf("/workspace/commitSHA_modular-magician_%s-old.txt", repo.Name)
-			commitSHA, err := rnr.ReadFile(variablePath)
-			if err != nil {
-				errors[repo.Title] = append(errors[repo.Title], "Failed to read commit sha from file")
-				continue
-			}
-			oldCommitSHA, err := rnr.ReadFile(oldVariablePath)
-			if err != nil {
-				errors[repo.Title] = append(errors[repo.Title], "Failed to read old commit sha from file")
-				continue
-			}
 			diffs = append(diffs, Diff{
 				Title:        repo.Title,
 				Repo:         repo.Name,
 				ShortStat:    shortStat,
-				CommitSHA:    commitSHA,
-				OldCommitSHA: oldCommitSHA,
+				CommitSHA:    commitSHAs[repo.Name],
+				OldCommitSHA: oldCommitSHAs[repo.Name],
 			})
 			repo.ChangedFiles, err = ctlr.DiffNameOnly(repo, oldBranch, newBranch)
 			if err != nil {
@@ -311,7 +420,7 @@ func execGenerateComment(prNumber int, ghTokenMagicModules, buildId, buildStep, 
 		"GOPATH": os.Getenv("GOPATH"),
 		"HOME":   os.Getenv("HOME"),
 	}
-	for _, repo := range []source.Repo{tpgRepo, tpgbRepo} {
+	for _, repo := range providerRepos {
 		if !repo.Cloned {
 			fmt.Println("Skipping diff processor; repo failed to clone: ", repo.Name)
 			continue
@@ -345,6 +454,13 @@ func execGenerateComment(prNumber int, ghTokenMagicModules, buildId, buildStep, 
 			}
 			data.MissingTests = missingTests
 
+			exhaustiveMissingTests, err := detectExhaustiveMissingTests(diffProcessorPath, repo.Path, rnr)
+			if err != nil {
+				fmt.Println("Error running exhaustive missing test detector: ", err)
+				errors[repo.Title] = append(errors[repo.Title], "The exhaustive missing test detector failed to run.")
+			}
+			data.ExhaustiveMissingTests = exhaustiveMissingTests
+
 			unreadableTests, err := detectUnreadableTests(diffProcessorPath, repo.Path, changedServices(repo.ChangedFiles), rnr)
 			if err != nil {
 				fmt.Println("Error running unreadable test detector: ", err)
@@ -366,13 +482,13 @@ func execGenerateComment(prNumber int, ghTokenMagicModules, buildId, buildStep, 
 			}
 			data.MissingIdentity = missingIdentity
 
-			errStrs := checkDocumentFrontmatter(repo)
+			errStrs := checkDocumentFrontmatter(*repo)
 			if len(errStrs) > 0 {
 				errors[repo.Title] = append(errors[repo.Title], errStrs...)
 			}
 		}
 
-		simpleDiff, err := computeAffectedResources(diffProcessorPath, rnr, repo)
+		simpleDiff, err := computeAffectedResources(diffProcessorPath, rnr, *repo)
 		if err != nil {
 			fmt.Println("computing changed resource schemas: ", err)
 			errors[repo.Title] = append(errors[repo.Title], "The diff processor crashed while computing changed resource schemas.")
@@ -411,7 +527,7 @@ func execGenerateComment(prNumber int, ghTokenMagicModules, buildId, buildStep, 
 
 	// Compute affected resources based on changed files
 	changedFilesAffectedResources := map[string]struct{}{}
-	for _, repo := range []source.Repo{tpgRepo, tpgbRepo} {
+	for _, repo := range providerRepos {
 		if !repo.Cloned {
 			fmt.Println("Skipping changed file service labels; repo failed to clone: ", repo.Name)
 			continue
@@ -632,6 +748,28 @@ func detectMissingTests(diffProcessorPath, tpgbLocalPath string, rnr ExecRunner)
 		return nil, err
 	}
 	return missingTests, rnr.PopDir()
+}
+
+// Run the exhaustive missing test detector and return the results.
+func detectExhaustiveMissingTests(diffProcessorPath, tpgbLocalPath string, rnr ExecRunner) (results map[string]*ExhaustiveMissingTestInfo, err error) {
+	if err := rnr.PushDir(diffProcessorPath); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if popErr := rnr.PopDir(); popErr != nil && err == nil {
+			err = popErr
+		}
+	}()
+
+	output, err := rnr.Run("bin/diff-processor", []string{"detect-missing-tests", "--exhaustive", "--include-covered", fmt.Sprintf("%s/google-beta/services", tpgbLocalPath)}, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	if err = json.Unmarshal([]byte(output), &results); err != nil {
+		return nil, err
+	}
+	return results, nil
 }
 
 // Run the unreadable test detector on the given services and return the

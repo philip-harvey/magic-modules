@@ -91,6 +91,11 @@ var ServicesListBeta = mapOf(
         "displayName" to "Assuredworkloads",
         "path" to "./google-beta/services/assuredworkloads"
     ),
+    "assuredworkloadsv2" to mapOf(
+        "name" to "assuredworkloadsv2",
+        "displayName" to "Assuredworkloadsv2",
+        "path" to "./google-beta/services/assuredworkloadsv2"
+    ),
     "backupdr" to mapOf(
         "name" to "backupdr",
         "displayName" to "Backupdr",
@@ -391,6 +396,11 @@ var ServicesListBeta = mapOf(
         "displayName" to "Deploymentmanager",
         "path" to "./google-beta/services/deploymentmanager"
     ),
+    "designcenter" to mapOf(
+        "name" to "designcenter",
+        "displayName" to "Designcenter",
+        "path" to "./google-beta/services/designcenter"
+    ),
     "developerconnect" to mapOf(
         "name" to "developerconnect",
         "displayName" to "Developerconnect",
@@ -405,6 +415,11 @@ var ServicesListBeta = mapOf(
         "name" to "dialogflowcx",
         "displayName" to "Dialogflowcx",
         "path" to "./google-beta/services/dialogflowcx"
+    ),
+    "dialogflowv2" to mapOf(
+        "name" to "dialogflowv2",
+        "displayName" to "Dialogflowv2",
+        "path" to "./google-beta/services/dialogflowv2"
     ),
     "discoveryengine" to mapOf(
         "name" to "discoveryengine",
@@ -951,6 +966,11 @@ var ServicesListBeta = mapOf(
         "name" to "vertexaiaad",
         "displayName" to "Vertexaiaad",
         "path" to "./google-beta/services/vertexaiaad"
+    ),
+    "vmmigration" to mapOf(
+        "name" to "vmmigration",
+        "displayName" to "Vmmigration",
+        "path" to "./google-beta/services/vmmigration"
     ),
     "vmwareengine" to mapOf(
         "name" to "vmwareengine",
